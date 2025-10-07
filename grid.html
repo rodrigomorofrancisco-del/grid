@@ -1,0 +1,392 @@
+<!doctype html>
+<!--
+  battle-grid-notion.html
+  Um arquivo HTML único para incorporar no Notion (iframe/embed)
+
+  Funcionalidades:
+  - Grade (grid) estilo D&D com ajuste de tamanho da célula
+  - Background do cenário (upload)
+  - Adicionar tokens (personagens/NPCs/monstros) via upload ou URL
+  - Adicionar objetos de cenário (mesas, portas, etc.)
+  - Drag & drop dos itens com snap à célula
+  - Camadas (tokens acima de objetos; controles para trazer para frente/atrás)
+  - Export / import do layout (JSON) para salvar e restaurar
+
+  Observações:
+  - Recomendado usar em iframe/HTML embed do Notion (Notion aceita arquivos HTML hospedados ou em alguns casos "embed" direto)
+  - Tudo é local (não há upload para servidor). Para persistência entre sessões use o botão Exportar/Importar.
+  - Comentários e nomes de variáveis em português.
+-->
+<html lang="pt-BR">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>Battle Grid - One Piece (Notion)</title>
+  <style>
+    :root{
+      --board-width: 900px;
+      --board-height: 600px;
+      --cell-size: 48px; /* tamanho da célula (padrão) */
+    }
+
+    body{font-family: Inter, Roboto, system-ui, -apple-system, 'Segoe UI', sans-serif; margin:0; padding:0; display:flex; height:100vh; box-sizing:border-box}
+    /* Container principal (útil para embed em Notion com largura limitada) */
+    .wrap{display:flex; gap:12px; padding:12px; width:100%; box-sizing:border-box}
+
+    /* Painel lateral de controles */
+    .controls{width:320px; max-width:35%; box-shadow:0 6px 18px rgba(0,0,0,.08); border-radius:10px; padding:12px; background:#fff}
+    .controls h2{margin:6px 0 10px 0; font-size:16px}
+    .controls label{display:block; font-size:13px; margin:8px 0 4px}
+    .controls input[type="file"], .controls input[type="number"], .controls input[type="text"], .controls select{width:100%}
+    .controls .row{display:flex; gap:8px}
+    .controls button{margin-top:8px; width:100%; padding:8px; border-radius:6px; cursor:pointer}
+    .muted{font-size:12px; color:#666}
+
+    /* Área do tabuleiro */
+    .board-wrap{flex:1; display:flex; align-items:center; justify-content:center}
+    .board{width:var(--board-width); height:var(--board-height); position:relative; overflow:hidden; border-radius:8px; box-shadow:0 6px 30px rgba(0,0,0,.12); background-size: cover; background-position:center center; background-repeat:no-repeat}
+
+    /* Camada da grade - usa background gradients para linhas */
+    .grid-overlay{
+      position:absolute; inset:0; pointer-events:none; /* grade não captura eventos - tokens sim */
+      background-image:
+        linear-gradient(to right, rgba(0,0,0,0.12) 1px, transparent 1px),
+        linear-gradient(to bottom, rgba(0,0,0,0.12) 1px, transparent 1px);
+      background-size: var(--cell-size) var(--cell-size), var(--cell-size) var(--cell-size);
+    }
+
+    /* Container das entidades (tokens + objetos) */
+    .entities{position:absolute; inset:0}
+
+    /* Tokens e objetos */
+    .entidade{position:absolute; touch-action:none; user-select:none; cursor:grab}
+    .entidade.dragging{cursor:grabbing;}
+    .entidade img{display:block; max-width:200px; max-height:200px; pointer-events:none}
+
+    /* Estilos específicos */
+    .token{outline:2px solid rgba(255,255,255,0.6); border-radius:6px}
+    .objeto{box-shadow:0 4px 12px rgba(0,0,0,.18)}
+
+    /* HUD de seleção */
+    .toolbar{position:absolute; right:8px; top:8px; display:flex; gap:6px}
+    .tool-btn{background:rgba(255,255,255,0.9); border-radius:6px; padding:6px; box-shadow:0 3px 8px rgba(0,0,0,.08); cursor:pointer}
+
+    /* pequena legenda e lista de entidades */
+    .lista-entidades{margin-top:10px; max-height:200px; overflow:auto}
+    .lista-entidades .item{display:flex; gap:8px; align-items:center; padding:6px; border-radius:6px}
+
+    /* Responsivo - reduzir board em telas pequenas */
+    @media (max-width:900px){
+      .wrap{flex-direction:column}
+      .controls{width:100%; max-width:none}
+      :root{--board-width:calc(100vw - 48px)}
+    }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <aside class="controls">
+      <h2>Controles da Batalha</h2>
+
+      <label>Background (cenário) — imagem</label>
+      <input id="inputBackground" type="file" accept="image/*">
+      <div class="row">
+        <button id="btnLimparBg">Remover background</button>
+        <button id="btnPreencherBg">Preencher</button>
+      </div>
+      <p class="muted">Dica: arraste uma imagem para o campo de upload ou use URL ao adicionar tokens/objetos.</p>
+
+      <label>Tamanho da célula (px)</label>
+      <input id="cellSize" type="number" min="16" max="128" value="48">
+
+      <label>Adicionar Token (personagens / monstros)</label>
+      <input id="inputToken" type="file" accept="image/*">
+      <label style="margin-top:6px">Adicionar Token por URL</label>
+      <input id="tokenUrl" type="text" placeholder="https://... (enter para adicionar)">
+
+      <label>Adicionar Objeto de Cenário</label>
+      <input id="inputObjeto" type="file" accept="image/*">
+      <label style="margin-top:6px">Adicionar Objeto por URL</label>
+      <input id="objUrl" type="text" placeholder="https://... (enter para adicionar)">
+
+      <div style="display:flex; gap:8px; margin-top:8px">
+        <button id="btnExport">Exportar JSON</button>
+        <button id="btnImport">Importar JSON</button>
+      </div>
+      <input id="fileImport" type="file" accept="application/json" style="display:none">
+
+      <h2 style="margin-top:12px">Entidades</h2>
+      <div class="lista-entidades" id="lista"></div>
+
+      <p class="muted" style="margin-top:8px">Modo de uso: adicione background, depois arraste tokens/objetos no tablero. Clique em uma entidade na lista para selecionar e usar os controles de camada (trazer para frente/ trás) ou remover.</p>
+    </aside>
+
+    <main class="board-wrap">
+      <div id="tabuleiro" class="board" style="--cell-size:var(--cell-size)">
+        <div class="grid-overlay" id="grade"></div>
+        <div class="entities" id="entidades"></div>
+        <div class="toolbar" id="toolbar" style="display:none">
+          <div class="tool-btn" id="btnFrente" title="Trazer para frente">▲</div>
+          <div class="tool-btn" id="btnTras" title="Enviar para trás">▼</div>
+          <div class="tool-btn" id="btnRemover" title="Remover">✖</div>
+        </div>
+      </div>
+    </main>
+  </div>
+
+  <script>
+    // ======== Configurações iniciais ========
+    const tabuleiro = document.getElementById('tabuleiro');
+    const entidadesEl = document.getElementById('entidades');
+    const lista = document.getElementById('lista');
+    const grade = document.getElementById('grade');
+
+    // estado local
+    let cellSizeInput = document.getElementById('cellSize');
+    let state = {
+      cellSize: Number(cellSizeInput.value) || 48,
+      entidades: [], // {id, tipo: 'token'|'objeto', x, y, w, h, src, z }
+      selecionada: null
+    };
+
+    // aplica tamanho da célula na grade (CSS variable)
+    function atualizaGrade(){
+      document.documentElement.style.setProperty('--cell-size', state.cellSize + 'px');
+    }
+    atualizaGrade();
+
+    cellSizeInput.addEventListener('change', ()=>{ state.cellSize = Number(cellSizeInput.value) || 48; atualizaGrade(); reposicionarTodas(); });
+
+    // ======== Helpers ========
+    function uid(prefix='id'){ return prefix + '_' + Math.random().toString(36).slice(2,9); }
+
+    // converte coordenadas do elemento para 'snapped' (alinha à grade)
+    function snapToGrid(x, y){
+      const rect = tabuleiro.getBoundingClientRect();
+      const localX = x - rect.left;
+      const localY = y - rect.top;
+      const col = Math.round(localX / state.cellSize);
+      const row = Math.round(localY / state.cellSize);
+      return {col, row, x: col * state.cellSize, y: row * state.cellSize};
+    }
+
+    // atualiza lista lateral com as entidades
+    function atualizaLista(){
+      lista.innerHTML = '';
+      state.entidades.sort((a,b)=>a.z-b.z).forEach(ent =>{
+        const item = document.createElement('div'); item.className='item';
+        item.innerHTML = `<div style="width:36px;height:36px;border-radius:6px;overflow:hidden"><img src="${ent.src}" style="width:36px;height:36px;object-fit:cover"></div><div style="flex:1"><strong style="font-size:13px">${ent.tipo} ${ent.id}</strong><div class="muted">${ent.col ?? ''}:${ent.row ?? ''}</div></div>`;
+        item.addEventListener('click', ()=>{ selecionaEntidade(ent.id); });
+        lista.appendChild(item);
+      });
+    }
+
+    // reposiciona DOM de todas as entidades com base no estado
+    function reposicionarTodas(){
+      entidadesEl.innerHTML = '';
+      state.entidades.forEach(ent=>{
+        const el = document.createElement('div');
+        el.className = 'entidade ' + (ent.tipo==='token' ? 'token':'objeto');
+        el.dataset.id = ent.id;
+        el.style.left = (ent.x || 0) + 'px';
+        el.style.top = (ent.y || 0) + 'px';
+        el.style.width = (ent.w || state.cellSize) + 'px';
+        el.style.height = (ent.h || state.cellSize) + 'px';
+        el.style.zIndex = ent.z || 1;
+        el.style.display = 'flex'; el.style.alignItems = 'center'; el.style.justifyContent = 'center';
+
+        const img = document.createElement('img'); img.src = ent.src; img.draggable=false; img.style.maxWidth='100%'; img.style.maxHeight='100%'; img.style.pointerEvents='none';
+        el.appendChild(img);
+
+        // eventos de drag
+        makeDraggable(el);
+
+        entidadesEl.appendChild(el);
+      });
+      atualizaLista();
+    }
+
+    // seleciona entidade por id e mostra toolbar
+    function selecionaEntidade(id){
+      state.selecionada = state.entidades.find(e=>e.id===id) || null;
+      const toolbar = document.getElementById('toolbar');
+      if(!state.selecionada){ toolbar.style.display='none'; return }
+      // encontra elemento DOM e posiciona toolbar ao lado
+      const el = entidadesEl.querySelector(`[data-id='${id}']`);
+      if(!el) { toolbar.style.display='none'; return }
+      toolbar.style.display='flex';
+      toolbar.style.top = (el.offsetTop + 6) + 'px';
+      toolbar.style.right = '6px';
+    }
+
+    // remove entidade selecionada
+    function removerSelecionada(){
+      if(!state.selecionada) return;
+      state.entidades = state.entidades.filter(e=>e.id!==state.selecionada.id);
+      state.selecionada = null;
+      atualizaLista(); reposicionarTodas();
+    }
+
+    // ajustar z-index
+    function zBringForward(){ if(!state.selecionada) return; state.selecionada.z = (state.selecionada.z||1)+1; reposicionarTodas(); }
+    function zSendBackward(){ if(!state.selecionada) return; state.selecionada.z = Math.max(0,(state.selecionada.z||1)-1); reposicionarTodas(); }
+
+    document.getElementById('btnRemover').addEventListener('click', ()=>{ removerSelecionada(); document.getElementById('toolbar').style.display='none'; });
+    document.getElementById('btnFrente').addEventListener('click', ()=>{ zBringForward(); });
+    document.getElementById('btnTras').addEventListener('click', ()=>{ zSendBackward(); });
+
+    // ======== Drag & Drop e movimento ========
+    function makeDraggable(el){
+      let dragging = false; let startX=0, startY=0, initLeft=0, initTop=0;
+
+      function start(e){
+        e.preventDefault(); dragging=true; el.classList.add('dragging');
+        const point = (e.touches && e.touches[0]) || e;
+        startX = point.clientX; startY = point.clientY;
+        initLeft = el.offsetLeft; initTop = el.offsetTop;
+        selecionaEntidade(el.dataset.id);
+      }
+      function move(e){
+        if(!dragging) return;
+        const point = (e.touches && e.touches[0]) || e;
+        const dx = point.clientX - startX; const dy = point.clientY - startY;
+        let nx = initLeft + dx; let ny = initTop + dy;
+        // limita aos bounds do tabuleiro
+        nx = Math.max(0, Math.min(nx, tabuleiro.clientWidth - el.clientWidth));
+        ny = Math.max(0, Math.min(ny, tabuleiro.clientHeight - el.clientHeight));
+        el.style.left = nx + 'px'; el.style.top = ny + 'px';
+      }
+      function end(e){
+        if(!dragging) return; dragging=false; el.classList.remove('dragging');
+        // snap final para grade
+        const snapped = snapToGrid(el.getBoundingClientRect().left + el.clientWidth/2, el.getBoundingClientRect().top + el.clientHeight/2);
+        const newX = Math.max(0, Math.min(snapped.x, tabuleiro.clientWidth - el.clientWidth));
+        const newY = Math.max(0, Math.min(snapped.y, tabuleiro.clientHeight - el.clientHeight));
+        el.style.left = newX + 'px'; el.style.top = newY + 'px';
+
+        // atualizar estado
+        const id = el.dataset.id; const ent = state.entidades.find(x=>x.id===id);
+        if(ent){ ent.x = newX; ent.y = newY; ent.col = Math.round(newX/state.cellSize); ent.row = Math.round(newY/state.cellSize); }
+        atualizaLista();
+      }
+
+      el.addEventListener('mousedown', start);
+      window.addEventListener('mousemove', move);
+      window.addEventListener('mouseup', end);
+      // touch
+      el.addEventListener('touchstart', start, {passive:false});
+      window.addEventListener('touchmove', move, {passive:false});
+      window.addEventListener('touchend', end);
+    }
+
+    // ======== Adicionar entidades (tokens / objetos) ========
+    function adicionarEntidade({src, tipo='token', w=null, h=null, x=0, y=0}){
+      const id = uid(tipo);
+      const z = (state.entidades.length ? Math.max(...state.entidades.map(e=>e.z||1)) + 1 : 1);
+      const largura = w || state.cellSize;
+      const altura = h || state.cellSize;
+      const ent = {id, tipo, src, x, y, w:largura, h:altura, z, col: Math.round(x/state.cellSize), row: Math.round(y/state.cellSize)};
+      state.entidades.push(ent);
+      reposicionarTodas();
+    }
+
+    // Upload background
+    const inputBg = document.getElementById('inputBackground');
+    inputBg.addEventListener('change', (ev)=>{
+      const f = ev.target.files[0]; if(!f) return;
+      const reader = new FileReader(); reader.onload = e=>{ tabuleiro.style.backgroundImage = `url('${e.target.result}')`; };
+      reader.readAsDataURL(f);
+    });
+    document.getElementById('btnLimparBg').addEventListener('click', ()=>{ tabuleiro.style.backgroundImage='none'; });
+    document.getElementById('btnPreencherBg').addEventListener('click', ()=>{ tabuleiro.style.backgroundSize='cover'; });
+
+    // input token file
+    document.getElementById('inputToken').addEventListener('change', ev=>{
+      const f = ev.target.files[0]; if(!f) return; const reader = new FileReader();
+      reader.onload = e=>{
+        // adiciona no centro
+        const x = Math.round((tabuleiro.clientWidth - state.cellSize)/2);
+        const y = Math.round((tabuleiro.clientHeight - state.cellSize)/2);
+        adicionarEntidade({src:e.target.result, tipo:'token', x, y});
+      };
+      reader.readAsDataURL(f);
+      ev.target.value = null;
+    });
+
+    // token por URL
+    document.getElementById('tokenUrl').addEventListener('keydown', (e)=>{ if(e.key==='Enter'){ const url=e.target.value.trim(); if(url) adicionarEntidade({src:url,tipo:'token', x:Math.round((tabuleiro.clientWidth - state.cellSize)/2), y:Math.round((tabuleiro.clientHeight - state.cellSize)/2)}); e.target.value=''; } });
+
+    // objeto file
+    document.getElementById('inputObjeto').addEventListener('change', ev=>{
+      const f = ev.target.files[0]; if(!f) return; const reader = new FileReader();
+      reader.onload = e=>{
+        const x = Math.round((tabuleiro.clientWidth - state.cellSize)/2);
+        const y = Math.round((tabuleiro.clientHeight - state.cellSize)/2);
+        adicionarEntidade({src:e.target.result, tipo:'objeto', x, y});
+      };
+      reader.readAsDataURL(f);
+      ev.target.value=null;
+    });
+
+    document.getElementById('objUrl').addEventListener('keydown', (e)=>{ if(e.key==='Enter'){ const url=e.target.value.trim(); if(url) adicionarEntidade({src:url,tipo:'objeto', x:Math.round((tabuleiro.clientWidth - state.cellSize)/2), y:Math.round((tabuleiro.clientHeight - state.cellSize)/2)}); e.target.value=''; } });
+
+    // ======== Export / Import ========
+    document.getElementById('btnExport').addEventListener('click', ()=>{
+      const payload = {cellSize: state.cellSize, background: tabuleiro.style.backgroundImage, entidades: state.entidades};
+      const blob = new Blob([JSON.stringify(payload, null, 2)], {type:'application/json'});
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a'); a.href=url; a.download='battle-grid-export.json'; a.click(); URL.revokeObjectURL(url);
+    });
+
+    document.getElementById('btnImport').addEventListener('click', ()=>{ document.getElementById('fileImport').click(); });
+    document.getElementById('fileImport').addEventListener('change', ev=>{
+      const f = ev.target.files[0]; if(!f) return; const reader = new FileReader();
+      reader.onload = e=>{
+        try{
+          const data = JSON.parse(e.target.result);
+          if(data.cellSize) state.cellSize = data.cellSize; cellSizeInput.value = state.cellSize; atualizaGrade();
+          if(data.background) tabuleiro.style.backgroundImage = data.background;
+          state.entidades = data.entidades || [];
+          reposicionarTodas();
+        }catch(err){ alert('Arquivo inválido.'); }
+      };
+      reader.readAsText(f);
+    });
+
+    // ======== Seleção por clique no tabuleiro (deselecionar) ========
+    tabuleiro.addEventListener('mousedown', (e)=>{
+      // se clicar fora de uma entidade, deseleciona
+      if(e.target === tabuleiro || e.target === grade || e.target === entidadesEl){ state.selecionada=null; document.getElementById('toolbar').style.display='none'; }
+    });
+
+    // ======== Ao redimensionar janelas, reposicionar (mantém consistência) ========
+    window.addEventListener('resize', ()=>{ reposicionarTodas(); });
+
+    // ======== Arrastar imagens diretamente para tabuleiro (drop) ========
+    tabuleiro.addEventListener('dragover', e=>{ e.preventDefault(); });
+    tabuleiro.addEventListener('drop', e=>{
+      e.preventDefault();
+      const dt = e.dataTransfer;
+      if(dt.files && dt.files.length){
+        const f = dt.files[0]; if(!f.type.startsWith('image/')) return; const reader = new FileReader();
+        reader.onload = ev=>{ const snap = snapToGrid(e.clientX, e.clientY); adicionarEntidade({src:ev.target.result, tipo:'token', x: snap.x, y: snap.y}); };
+        reader.readAsDataURL(f);
+      } else if(dt.items && dt.items.length){
+        // suportar imagens por URL arrastadas do navegador
+        const url = dt.getData('text/uri-list') || dt.getData('text/plain');
+        if(url) { const snap = snapToGrid(e.clientX, e.clientY); adicionarEntidade({src:url, tipo:'token', x: snap.x, y: snap.y}); }
+      }
+    });
+
+    // ======== Inicialização vazia ========
+    reposicionarTodas();
+
+    // ======== Extras e melhorias possíveis (comentadas):
+    // - Suporte a rotação/escala de tokens
+    // - Ferramenta de lápis para desenhar áreas (nuvens de fumaça, água)
+    // - Movimento por múltiplas células com animação
+    // - Snap baseado em centro ou canto (opção)
+    // - Lock de entidades (não movíveis)
+  </script>
+</body>
+</html>
